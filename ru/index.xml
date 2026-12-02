@@ -10,7 +10,175 @@
 <atom:link href="https://ttldtor.github.io/ttldtor-blog/ru/index.xml" rel="self" type="application/rss+xml"/>
 <description>ttldtor&#39;s blog</description>
 <generator>quarto-1.11.9</generator>
-<lastBuildDate>Thu, 05 Nov 2026 00:00:00 GMT</lastBuildDate>
+<lastBuildDate>Wed, 02 Dec 2026 00:00:00 GMT</lastBuildDate>
+<item>
+  <title>Мьютекс, который я не уничтожаю</title>
+  <dc:creator>ttldtor </dc:creator>
+  <link>https://ttldtor.github.io/ttldtor-blog/ru/posts/2026-12-02-leaked-static-mutex/</link>
+  <description><![CDATA[ 
+
+
+
+
+
+<p>Недавно разбирался с завершением работы в dxFeed Graal C++ API и в итоге пришёл вот к такому коду:</p>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb1" style="background: #f1f3f5;"><pre class="sourceCode cpp code-with-copy"><code class="sourceCode cpp"><span id="cb1-1"><span class="bu" style="color: null;
+background-color: null;
+font-style: inherit;">std::</span>mutex <span class="op" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">&amp;</span>shutdownMutex<span class="op" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">()</span> <span class="kw" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">noexcept</span> <span class="op" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">{</span></span>
+<span id="cb1-2">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">static</span> <span class="kw" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">auto</span> <span class="op" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">&amp;</span>mutex <span class="op" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">=</span> <span class="op" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">*</span><span class="kw" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">new</span> <span class="bu" style="color: null;
+background-color: null;
+font-style: inherit;">std::</span>mutex<span class="op" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">{};</span></span>
+<span id="cb1-3"></span>
+<span id="cb1-4">    <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">return</span> mutex<span class="op" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">;</span></span>
+<span id="cb1-5"><span class="op" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">}</span></span></code></pre></div></div>
+<p>Выглядит подозрительно: выделил мьютекс через <code>new</code> и нигде не удаляю. Но тут это сделано специально.</p>
+<p><code>shutdown()</code> может быть вызван из деструктора статического объекта. В этот момент другие статики уже могут разрушаться, и полагаться на то, что обычный статический мьютекс всё ещё доступен, не хочется.</p>
+<p>Но чтобы объяснить, зачем вообще понадобился этот мьютекс, придётся немного рассказать про завершение работы библиотеки.</p>
+<section id="как-всё-началось" class="level2">
+<h2 class="anchored" data-anchor-id="как-всё-началось">Как всё началось</h2>
+<p>dxFeed Graal C++ API — это C++-обёртка над библиотекой, собранной с помощью GraalVM Native Image. У рантайма есть свои потоки, которые в том числе вызывают пользовательские обработчики событий.</p>
+<p>Раньше изолят Graal хранился в виде локального статика. При завершении программы его деструктор освобождал Java-объекты и вызывал <code>graal_detach_all_threads_and_tear_down_isolate()</code>.</p>
+<p>И тут обнаружилось, что при открытом соединении завершение работы может зависнуть: teardown ждёт завершения Java-потоков, а те ещё занимаются своими делами. <code>main()</code> уже закончился, а процесс всё ещё висит.</p>
+<p>Заодно нашлась другая проблема: статические реестры могли разрушаться, пока колбэки продолжали работать. ASan вполне справедливо находил там <code>heap-use-after-free</code>.</p>
+<p>В <a href="https://github.com/dxFeed/dxfeed-graal-cxx-api/pull/158">исправлении</a> я перестал автоматически уничтожать изолят и несколько объектов, к которым обращаются колбэки, а для аккуратного закрытия добавил явный <code>dxfcpp::shutdown()</code>.</p>
+<p>Ещё появился обработчик выхода: он запрещает новые колбэки и ограниченное время ждёт те, которые уже выполняются. Но это не универсальная гарантия для всех статиков приложения. Например, статики, созданные после регистрации обработчика, могут быть разрушены раньше него.</p>
+</section>
+<section id="откуда-взялся-второй-shutdown" class="level2">
+<h2 class="anchored" data-anchor-id="откуда-взялся-второй-shutdown">Откуда взялся второй shutdown</h2>
+<p>Позже проблема нашлась уже в тестах под санитайзерами.</p>
+<p>LeakSanitizer видел память оставшегося изолята Graal при выходе. Для неё было добавлено подавление, но оно скрывало и утечки C++ API, если в стеке выделения попадались кадры SDK. Не очень удобно проверять утечки, когда нужный фильтр заодно прячет лишнее.</p>
+<p>Поэтому для тестов под санитайзерами добавился внутренний <code>Isolate::shutdownAndTearDown()</code>: сначала он вызывает <code>shutdown()</code>, а потом, если это возможно, уничтожает изолят через <code>graal_detach_all_threads_and_tear_down_isolate()</code>.</p>
+<p>Подробности и результаты проверок описаны в <a href="https://github.com/dxFeed/dxfeed-graal-cxx-api/pull/233">PR с этим изменением</a>.</p>
+<p>Теперь появились два действия, которые нужно упорядочить относительно друг друга: обычный <code>shutdown()</code> и тестовый teardown. Для этого и используется <code>shutdownMutex()</code>.</p>
+<p>Тут есть нюанс: <code>shutdownAndTearDown()</code> сначала вызывает <code>shutdown()</code>, а затем отдельно захватывает тот же мьютекс для teardown. Это не одна непрерывная блокировка на оба этапа. Сам teardown также проверяет, не остались ли активные колбэки: если остались, он может отказаться от уничтожения изолята.</p>
+</section>
+<section id="почему-мьютекс-через-new" class="level2">
+<h2 class="anchored" data-anchor-id="почему-мьютекс-через-new">Почему мьютекс через <code>new</code></h2>
+<p>Можно было бы написать так:</p>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb2" style="background: #f1f3f5;"><pre class="sourceCode cpp code-with-copy"><code class="sourceCode cpp"><span id="cb2-1"><span class="bu" style="color: null;
+background-color: null;
+font-style: inherit;">std::</span>mutex <span class="op" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">&amp;</span>shutdownMutex<span class="op" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">()</span> <span class="kw" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">noexcept</span> <span class="op" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">{</span></span>
+<span id="cb2-2">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">static</span> <span class="bu" style="color: null;
+background-color: null;
+font-style: inherit;">std::</span>mutex mutex<span class="op" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">;</span></span>
+<span id="cb2-3"></span>
+<span id="cb2-4">    <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">return</span> mutex<span class="op" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">;</span></span>
+<span id="cb2-5"><span class="op" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">}</span></span></code></pre></div></div>
+<p>Локальные статики удобны тем, что C++ обеспечивает потокобезопасность их динамической инициализации: если несколько потоков одновременно впервые дошли до объявления, один выполнит инициализацию, а остальные подождут.</p>
+<p>Но здесь проблема не только в создании. Важно, чтобы мьютекс был доступен и при завершении работы программы.</p>
+<p>Допустим, у пользователя есть глобальный объект. В его деструкторе закрываются подписки и вызывается <code>shutdown()</code>. Если к этому моменту объект мьютекса уже разрушен, обращаться к нему нельзя. Для локального статика повторный проход через определение после его разрушения при разрушении другого статика приводит к <a href="https://eel.is/c%2B%2Bdraft/basic.start.term">неопределённому поведению</a>.</p>
+<p>При этом не хочется сводить всё к правилу «создали позже — разрушили раньше» без оговорок. На порядок влияют вид инициализации, свойства объекта и версия правил языка. Например, мьютекс может быть постоянно инициализирован; актуальный рабочий проект стандарта также отдельно описывает порядок для объектов с <em>constant destruction</em>.</p>
+<p>Поэтому в этом месте я решил не полагаться на подходящий порядок разрушения обычного статического мьютекса:</p>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb3" style="background: #f1f3f5;"><pre class="sourceCode cpp code-with-copy"><code class="sourceCode cpp"><span id="cb3-1"><span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">static</span> <span class="kw" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">auto</span> <span class="op" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">&amp;</span>mutex <span class="op" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">=</span> <span class="op" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">*</span><span class="kw" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">new</span> <span class="bu" style="color: null;
+background-color: null;
+font-style: inherit;">std::</span>mutex<span class="op" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">{};</span></span></code></pre></div></div>
+<p>Ссылка хранится как локальный статик, а сам мьютекс выделяется отдельно. <code>delete</code> для него нет, поэтому деструктор мьютекса при завершении программы не вызывается. При завершении процесса память вернёт операционная система.</p>
+<p>Это не новый приём: вариант с объектом, который создаётся при первом обращении и намеренно не уничтожается, есть, например, в <a href="https://isocpp.org/wiki/faq/ctors#static-init-order-on-first-use">C++ FAQ</a>.</p>
+<p>У решения есть и цена. <code>shutdownMutex()</code> объявлена <code>noexcept</code>, а первый вызов выполняет <code>new</code>. Если выделение памяти выбросит исключение, наружу оно уже не выйдет: будет вызван <code>std::terminate</code>.</p>
+</section>
+<section id="а-constinit" class="level2">
+<h2 class="anchored" data-anchor-id="а-constinit">А <code>constinit</code>?</h2>
+<p>Рядом в коде есть флаги <code>constinit std::atomic&lt;bool&gt;</code>, поэтому вопрос напрашивается: может, и мьютекс сделать <code>constinit</code>?</p>
+<p>С <code>std::mutex</code> всё зависит от используемой стандартной библиотеки и версии инструментов. Например, в MSVC STL конструктор сделали <code>constexpr</code> в <a href="https://github.com/microsoft/STL/pull/3824">этом изменении</a>, а позднее деструктор сделали <a href="https://github.com/microsoft/STL/pull/4390">тривиальным</a>.</p>
+<p>Это влияет на то, как можно инициализировать мьютекс и что происходит при завершении работы. Но <code>constinit</code> сам по себе говорит об инициализации, а не выражает намерение «никогда не уничтожать этот объект». В данном случае я выбрал явный вариант, который не ставит время жизни самого мьютекса в зависимость от порядка уничтожения статиков.</p>
+<p>Кстати, у изменения конструктора MSVC нашлась своя история. Приложения, собранные новым тулчейном, могли падать внутри работы с мьютексом, если загружали более старую <code>msvcp140.dll</code>. Microsoft отдельно отмечает ограничение бинарной совместимости: установленный runtime должен соответствовать используемому тулчейну или быть новее. Вот <a href="https://github.com/microsoft/STL/issues/4730">отчёт об одном таком случае</a> и <a href="https://github.com/microsoft/STL/wiki/Changelog/8b2a8f018ffabcd8407b9115d5a7128260c7cefe">запись в changelog</a>.</p>
+<p>Это отдельная проблема совместимости runtime; выделение мьютекса через <code>new</code> само по себе её не исправляет.</p>
+</section>
+<section id="что-этот-мьютекс-не-исправляет" class="level2">
+<h2 class="anchored" data-anchor-id="что-этот-мьютекс-не-исправляет">Что этот мьютекс не исправляет</h2>
+<p>Неуничтожаемый мьютекс решает только вопрос его времени жизни. Он не делает безопасным произвольный код при завершении процесса.</p>
+<p>Например, на Windows при вызове <code>ExitProcess</code> остальные потоки завершаются до того, как DLL получат <code>DLL_PROCESS_DETACH</code>. Если один из завершённых потоков держал блокировку, а код при detach попытается её захватить, можно получить взаимоблокировку. Это отдельно описано в документации <a href="https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-exitprocess">ExitProcess</a>.</p>
+<p>С работой из <code>DllMain</code> вообще нужно быть осторожным: он вызывается под loader lock, поэтому там есть серьёзные ограничения на синхронизацию и вызовы других функций. У Microsoft есть отдельный документ с <a href="https://learn.microsoft.com/en-us/windows/win32/dlls/dynamic-link-library-best-practices">рекомендациями для DLL</a>.</p>
+<p>В коде библиотеки это тоже учитывается. На Windows обработка выхода зависит от варианта сборки: для MSVC с динамическим CRT используется регистрация через <code>_crt_atexit</code>, а модуль закрепляется в процессе. Для DLL с MinGW или статическим CRT обработчик при detach не ждёт оставшиеся колбэки. Подробности и ограничения есть в <a href="https://github.com/dxFeed/dxfeed-graal-cxx-api/pull/158">PR про завершение работы</a> и в <a href="https://github.com/dxFeed/dxfeed-graal-cxx-api/blob/eea957bf08bcd56001dcc0c549b4dbb1217a653e/src/internal/Isolate.cpp#L283-L350">реализации</a>.</p>
+<p>Есть ещё отдельное ограничение: <code>shutdown()</code> нельзя вызывать из слушателя или колбэка библиотеки. Он может ждать завершения активных слушателей, а значит, такой вызов рисковал бы ждать сам себя. В текущей реализации это проверяется до захвата мьютекса, и вызов завершается исключением.</p>
+</section>
+<section id="и-сколько-же-он-ждёт" class="level2">
+<h2 class="anchored" data-anchor-id="и-сколько-же-он-ждёт">И сколько же он ждёт?</h2>
+<p>В коде есть ожидание активных колбэков с тайм-аутом в <strong>две секунды</strong>. Оно используется обработчиком выхода и при явном <code>shutdown()</code>.</p>
+<p>Но это не означает, что весь <code>shutdown()</code> гарантированно закончится за две секунды. После этого вызывается <code>dxfg_v4_system_shutdown()</code>, который ждёт завершения активных вызовов слушателей и закрытия объектов <code>DXEndpoint</code>. Общего двухсекундного тайм-аута для этого ожидания нет. Поэтому запускать <code>shutdown()</code> из произвольного позднего обработчика выхода и надеяться на быстрый результат — так себе идея.</p>
+<p>В общем, одна маленькая утечка не заменяет нормальный порядок завершения работы. Она лишь убирает из этого порядка один мьютекс, чтобы он не успел исчезнуть раньше вызова <code>shutdown()</code>.</p>
+<p>А начиналось всё с того, что процесс просто не хотел закрываться после <code>main()</code>.</p>
+<p><a href="../../../en/posts/2026-12-02-leaked-static-mutex/index.html">EN</a></p>
+
+
+</section>
+
+ ]]></description>
+  <category>ru</category>
+  <category>C++</category>
+  <category>GraalVM</category>
+  <category>Windows</category>
+  <guid>https://ttldtor.github.io/ttldtor-blog/ru/posts/2026-12-02-leaked-static-mutex/</guid>
+  <pubDate>Wed, 02 Dec 2026 00:00:00 GMT</pubDate>
+</item>
 <item>
   <title>Куда dbghelp дел параметры функции</title>
   <dc:creator>ttldtor </dc:creator>

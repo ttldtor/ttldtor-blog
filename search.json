@@ -1,10 +1,192 @@
 [
   {
+    "objectID": "en/index.html",
+    "href": "en/index.html",
+    "title": "ttldtor’s blog",
+    "section": "",
+    "text": "The mutex I never destroy\n\n\n\nen\n\nC++\n\nGraalVM\n\nWindows\n\n\n\n\n\n\n\n\n\n\n\nDec 2, 2026\n\n\nttldtor\n\n\n\n\n\n\n\n\n\n\n\n\nWhere did dbghelp put my function parameters?\n\n\n\nen\n\nC++\n\nWindows\n\ndbghelp\n\n\n\n\n\n\n\n\n\n\n\nNov 5, 2026\n\n\nttldtor\n\n\n\n\n\n\n\n\n\n\n\n\nParser Fix in Process\n\n\n\nen\n\nProcess\n\nLinux\n\n\n\n\n\n\n\n\n\n\n\nSep 15, 2026\n\n\nttldtor\n\n\n\n\n\n\n\n\n\n\n\n\nFirst post\n\n\n\nen\n\n\n\n\n\n\n\n\n\n\n\nAug 23, 2026\n\n\nttldtor\n\n\n\n\n\nNo matching items"
+  },
+  {
+    "objectID": "en/posts/2026-09-15-process-fix/index.html",
+    "href": "en/posts/2026-09-15-process-fix/index.html",
+    "title": "Parser Fix in Process",
+    "section": "",
+    "text": "I fixed the /proc/self/status parser in the Process library so that it correctly reads information about a process’s memory usage.\nI also added more tests. It works great. Next, I need to figure out how to calculate virtual memory usage properly.\nRU"
+  },
+  {
+    "objectID": "en/posts/2026-12-02-leaked-static-mutex/index.html",
+    "href": "en/posts/2026-12-02-leaked-static-mutex/index.html",
+    "title": "The mutex I never destroy",
+    "section": "",
+    "text": "I was working on shutdown in dxFeed Graal C++ API recently and ended up with this:\nLooks suspicious: I allocate a mutex with new and never delete it. But this time it’s on purpose.\nshutdown() can be called from a static object’s destructor. By then, other statics may already be getting destroyed, so I don’t want to rely on an ordinary static mutex still being available.\nTo explain why I needed this mutex in the first place, though, I need to talk a bit about how the library shuts down."
+  },
+  {
+    "objectID": "en/posts/2026-12-02-leaked-static-mutex/index.html#how-it-started",
+    "href": "en/posts/2026-12-02-leaked-static-mutex/index.html#how-it-started",
+    "title": "The mutex I never destroy",
+    "section": "How it started",
+    "text": "How it started\ndxFeed Graal C++ API is a C++ wrapper around a library built with GraalVM Native Image. The runtime has its own threads, which among other things call user event listeners.\nThe Graal isolate used to be a function-local static. When the program exited, its destructor released Java objects and called graal_detach_all_threads_and_tear_down_isolate().\nIt turned out that shutdown could hang with an open connection: teardown waits for the Java threads to finish, and they’re still busy doing their thing. main() has returned, but the process is still there.\nThere was another problem too: static registries could be destroyed while callbacks were still running. ASan quite rightly found a heap-use-after-free there.\nIn the fix, I stopped automatically destroying the isolate and several objects used by callbacks, and added an explicit dxfcpp::shutdown() for a clean shutdown.\nThere’s also an exit handler now: it stops new callbacks and waits for a limited time for callbacks already in progress. This isn’t a blanket guarantee for every static in the application, though. For example, statics created after the handler is registered may be destroyed before it runs."
+  },
+  {
+    "objectID": "en/posts/2026-12-02-leaked-static-mutex/index.html#where-the-second-shutdown-came-from",
+    "href": "en/posts/2026-12-02-leaked-static-mutex/index.html#where-the-second-shutdown-came-from",
+    "title": "The mutex I never destroy",
+    "section": "Where the second shutdown came from",
+    "text": "Where the second shutdown came from\nLater, another problem showed up in the sanitizer tests.\nLeakSanitizer saw the memory of the still-running Graal isolate at exit. There was a suppression for it, but that also hid leaks in the C++ API when SDK frames appeared in the allocation stack. Not great when the filter you need also hides things you want to find.\nSo I added an internal Isolate::shutdownAndTearDown() for sanitizer tests. It calls shutdown() first and then, if possible, destroys the isolate with graal_detach_all_threads_and_tear_down_isolate().\nThe details and verification results are in the PR for that change.\nThat left me with two operations that need to be ordered against each other: the regular shutdown() and the test teardown. That’s what shutdownMutex() is for.\nThere’s a detail here: shutdownAndTearDown() calls shutdown() first, then separately acquires the same mutex for teardown. It doesn’t hold one continuous lock across both stages. Teardown also checks for callbacks still in progress and can refuse to destroy the isolate if any remain."
+  },
+  {
+    "objectID": "en/posts/2026-12-02-leaked-static-mutex/index.html#why-allocate-the-mutex-with-new",
+    "href": "en/posts/2026-12-02-leaked-static-mutex/index.html#why-allocate-the-mutex-with-new",
+    "title": "The mutex I never destroy",
+    "section": "Why allocate the mutex with new?",
+    "text": "Why allocate the mutex with new?\nI could have written it like this:\nstd::mutex &shutdownMutex() noexcept {\n    static std::mutex mutex;\n\n    return mutex;\n}\nFunction-local statics are convenient because C++ makes their dynamic initialization thread-safe: if several threads first reach the declaration at the same time, one initializes the object and the others wait.\nBut creation isn’t the only problem here. The mutex also needs to be available while the program is shutting down.\nSuppose a user has a global object that closes subscriptions and calls shutdown() in its destructor. If the mutex has already been destroyed by then, it can’t be used. Passing through the definition of a previously destroyed local static during another static object’s destruction is undefined behavior.\nI don’t want to reduce all of this to “constructed later, destroyed earlier” without qualifications, though. The ordering depends on the kind of initialization, the object’s properties and the language rules in use. For example, a mutex can be constant-initialized; the current working draft of the standard also has a separate ordering rule for objects with constant destruction.\nSo here I chose not to rely on an ordinary static mutex being destroyed in the right order:\nstatic auto &mutex = *new std::mutex{};\nThe reference is a function-local static, while the mutex itself is allocated separately. There’s no delete, so the mutex’s destructor isn’t called when the program exits. The operating system reclaims the memory when the process ends.\nThis isn’t a new trick: the C++ FAQ, for example, describes an object created on first use and intentionally never destroyed.\nThere is a cost, though. shutdownMutex() is declared noexcept, and the first call performs a new. If allocation throws an exception, it can’t escape the function: std::terminate will be called."
+  },
+  {
+    "objectID": "en/posts/2026-12-02-leaked-static-mutex/index.html#what-about-constinit",
+    "href": "en/posts/2026-12-02-leaked-static-mutex/index.html#what-about-constinit",
+    "title": "The mutex I never destroy",
+    "section": "What about constinit?",
+    "text": "What about constinit?\nThere are constinit std::atomic&lt;bool&gt; flags nearby in the code, so the question is: why not make the mutex constinit too?\nWith std::mutex, that depends on the standard library and toolchain version. For example, MSVC STL made the constructor constexpr in this change, and later made the destructor trivial.\nThat affects how the mutex can be initialized and what happens during shutdown. But constinit itself is about initialization; it doesn’t express “never destroy this object”. Here I chose an explicit way to keep the mutex’s lifetime independent of the order in which statics are destroyed.\nBy the way, the MSVC constructor change had a story of its own. Applications built with a newer toolchain could crash inside mutex code if they loaded an older msvcp140.dll. Microsoft notes the binary compatibility restriction: the installed runtime needs to match the toolchain or be newer. Here’s one report and the changelog entry.\nThat’s a separate runtime compatibility issue; allocating the mutex with new doesn’t fix it by itself."
+  },
+  {
+    "objectID": "en/posts/2026-12-02-leaked-static-mutex/index.html#what-this-mutex-doesnt-fix",
+    "href": "en/posts/2026-12-02-leaked-static-mutex/index.html#what-this-mutex-doesnt-fix",
+    "title": "The mutex I never destroy",
+    "section": "What this mutex doesn’t fix",
+    "text": "What this mutex doesn’t fix\nNever destroying the mutex only addresses its lifetime. It doesn’t make arbitrary code safe to run during process termination.\nOn Windows, for example, ExitProcess terminates the other threads before DLLs receive DLL_PROCESS_DETACH. If one of those threads held a lock and detach code tries to acquire it, the process can deadlock. The ExitProcess documentation describes this case.\nYou also have to be careful with work in DllMain: it runs under the loader lock, so there are significant restrictions on synchronization and calls to other functions. Microsoft has a separate document on DLL best practices.\nThe library takes this into account too. On Windows, exit handling depends on the build: with MSVC and the dynamic CRT, the handler is registered through _crt_atexit and the module is pinned in the process. For a DLL built with MinGW or the static CRT, the handler doesn’t wait for remaining callbacks during detach. The details and limitations are in the shutdown PR and the implementation.\nThere’s another restriction: shutdown() can’t be called from a listener or a library callback. It may wait for active listeners to finish, so such a call could end up waiting for itself. The current implementation checks this before acquiring the mutex and throws an exception."
+  },
+  {
+    "objectID": "en/posts/2026-12-02-leaked-static-mutex/index.html#so-how-long-does-it-wait",
+    "href": "en/posts/2026-12-02-leaked-static-mutex/index.html#so-how-long-does-it-wait",
+    "title": "The mutex I never destroy",
+    "section": "So how long does it wait?",
+    "text": "So how long does it wait?\nThe code waits up to two seconds for callbacks in progress. Both the exit handler and an explicit shutdown() use that wait.\nThat doesn’t mean the whole shutdown() is guaranteed to finish in two seconds. Afterwards, it calls dxfg_v4_system_shutdown(), which waits for active listener calls to finish and DXEndpoint objects to close. There’s no overall two-second timeout on that wait. So calling shutdown() from an arbitrary late exit handler and hoping it returns quickly isn’t a great idea.\nIn the end, one small leak doesn’t replace a proper shutdown sequence. It just takes one mutex out of that sequence so it can’t disappear before a call to shutdown().\nAnd it all started with a process that simply didn’t want to exit after main().\nRU"
+  },
+  {
+    "objectID": "ru/index.html",
+    "href": "ru/index.html",
+    "title": "ttldtor’s blog",
+    "section": "",
+    "text": "Мьютекс, который я не уничтожаю\n\n\n\nru\n\nC++\n\nGraalVM\n\nWindows\n\n\n\n\n\n\n\n\n\n\n\n2 дек. 2026 г.\n\n\nttldtor\n\n\n\n\n\n\n\n\n\n\n\n\nКуда dbghelp дел параметры функции\n\n\n\nru\n\nC++\n\nWindows\n\ndbghelp\n\n\n\n\n\n\n\n\n\n\n\n5 нояб. 2026 г.\n\n\nttldtor\n\n\n\n\n\n\n\n\n\n\n\n\nФикс парсера в Process\n\n\n\nru\n\nProcess\n\nLinux\n\n\n\n\n\n\n\n\n\n\n\n15 сент. 2026 г.\n\n\nttldtor\n\n\n\n\n\n\n\n\n\n\n\n\nПервый пост\n\n\n\nru\n\n\n\n\n\n\n\n\n\n\n\n23 авг. 2026 г.\n\n\nttldtor\n\n\n\n\n\nНет подходящих элементов"
+  },
+  {
+    "objectID": "ru/posts/2026-09-15-process-fix/index.html",
+    "href": "ru/posts/2026-09-15-process-fix/index.html",
+    "title": "Фикс парсера в Process",
+    "section": "",
+    "text": "Пофиксил парсер для /proc/self/status, чтобы правильно считвать инфу о потребляемой памяти процессом в либе Process.\nДобавил тестов. Работает шикарно. Дальше надо будет разобраться с подсчётом виртуальной памяти.\nEN"
+  },
+  {
+    "objectID": "ru/posts/2026-12-02-leaked-static-mutex/index.html",
+    "href": "ru/posts/2026-12-02-leaked-static-mutex/index.html",
+    "title": "Мьютекс, который я не уничтожаю",
+    "section": "",
+    "text": "Недавно разбирался с завершением работы в dxFeed Graal C++ API и в итоге пришёл вот к такому коду:\nВыглядит подозрительно: выделил мьютекс через new и нигде не удаляю. Но тут это сделано специально.\nshutdown() может быть вызван из деструктора статического объекта. В этот момент другие статики уже могут разрушаться, и полагаться на то, что обычный статический мьютекс всё ещё доступен, не хочется.\nНо чтобы объяснить, зачем вообще понадобился этот мьютекс, придётся немного рассказать про завершение работы библиотеки."
+  },
+  {
+    "objectID": "ru/posts/2026-12-02-leaked-static-mutex/index.html#как-всё-началось",
+    "href": "ru/posts/2026-12-02-leaked-static-mutex/index.html#как-всё-началось",
+    "title": "Мьютекс, который я не уничтожаю",
+    "section": "Как всё началось",
+    "text": "Как всё началось\ndxFeed Graal C++ API — это C++-обёртка над библиотекой, собранной с помощью GraalVM Native Image. У рантайма есть свои потоки, которые в том числе вызывают пользовательские обработчики событий.\nРаньше изолят Graal хранился в виде локального статика. При завершении программы его деструктор освобождал Java-объекты и вызывал graal_detach_all_threads_and_tear_down_isolate().\nИ тут обнаружилось, что при открытом соединении завершение работы может зависнуть: teardown ждёт завершения Java-потоков, а те ещё занимаются своими делами. main() уже закончился, а процесс всё ещё висит.\nЗаодно нашлась другая проблема: статические реестры могли разрушаться, пока колбэки продолжали работать. ASan вполне справедливо находил там heap-use-after-free.\nВ исправлении я перестал автоматически уничтожать изолят и несколько объектов, к которым обращаются колбэки, а для аккуратного закрытия добавил явный dxfcpp::shutdown().\nЕщё появился обработчик выхода: он запрещает новые колбэки и ограниченное время ждёт те, которые уже выполняются. Но это не универсальная гарантия для всех статиков приложения. Например, статики, созданные после регистрации обработчика, могут быть разрушены раньше него."
+  },
+  {
+    "objectID": "ru/posts/2026-12-02-leaked-static-mutex/index.html#откуда-взялся-второй-shutdown",
+    "href": "ru/posts/2026-12-02-leaked-static-mutex/index.html#откуда-взялся-второй-shutdown",
+    "title": "Мьютекс, который я не уничтожаю",
+    "section": "Откуда взялся второй shutdown",
+    "text": "Откуда взялся второй shutdown\nПозже проблема нашлась уже в тестах под санитайзерами.\nLeakSanitizer видел память оставшегося изолята Graal при выходе. Для неё было добавлено подавление, но оно скрывало и утечки C++ API, если в стеке выделения попадались кадры SDK. Не очень удобно проверять утечки, когда нужный фильтр заодно прячет лишнее.\nПоэтому для тестов под санитайзерами добавился внутренний Isolate::shutdownAndTearDown(): сначала он вызывает shutdown(), а потом, если это возможно, уничтожает изолят через graal_detach_all_threads_and_tear_down_isolate().\nПодробности и результаты проверок описаны в PR с этим изменением.\nТеперь появились два действия, которые нужно упорядочить относительно друг друга: обычный shutdown() и тестовый teardown. Для этого и используется shutdownMutex().\nТут есть нюанс: shutdownAndTearDown() сначала вызывает shutdown(), а затем отдельно захватывает тот же мьютекс для teardown. Это не одна непрерывная блокировка на оба этапа. Сам teardown также проверяет, не остались ли активные колбэки: если остались, он может отказаться от уничтожения изолята."
+  },
+  {
+    "objectID": "ru/posts/2026-12-02-leaked-static-mutex/index.html#почему-мьютекс-через-new",
+    "href": "ru/posts/2026-12-02-leaked-static-mutex/index.html#почему-мьютекс-через-new",
+    "title": "Мьютекс, который я не уничтожаю",
+    "section": "Почему мьютекс через new",
+    "text": "Почему мьютекс через new\nМожно было бы написать так:\nstd::mutex &shutdownMutex() noexcept {\n    static std::mutex mutex;\n\n    return mutex;\n}\nЛокальные статики удобны тем, что C++ обеспечивает потокобезопасность их динамической инициализации: если несколько потоков одновременно впервые дошли до объявления, один выполнит инициализацию, а остальные подождут.\nНо здесь проблема не только в создании. Важно, чтобы мьютекс был доступен и при завершении работы программы.\nДопустим, у пользователя есть глобальный объект. В его деструкторе закрываются подписки и вызывается shutdown(). Если к этому моменту объект мьютекса уже разрушен, обращаться к нему нельзя. Для локального статика повторный проход через определение после его разрушения при разрушении другого статика приводит к неопределённому поведению.\nПри этом не хочется сводить всё к правилу «создали позже — разрушили раньше» без оговорок. На порядок влияют вид инициализации, свойства объекта и версия правил языка. Например, мьютекс может быть постоянно инициализирован; актуальный рабочий проект стандарта также отдельно описывает порядок для объектов с constant destruction.\nПоэтому в этом месте я решил не полагаться на подходящий порядок разрушения обычного статического мьютекса:\nstatic auto &mutex = *new std::mutex{};\nСсылка хранится как локальный статик, а сам мьютекс выделяется отдельно. delete для него нет, поэтому деструктор мьютекса при завершении программы не вызывается. При завершении процесса память вернёт операционная система.\nЭто не новый приём: вариант с объектом, который создаётся при первом обращении и намеренно не уничтожается, есть, например, в C++ FAQ.\nУ решения есть и цена. shutdownMutex() объявлена noexcept, а первый вызов выполняет new. Если выделение памяти выбросит исключение, наружу оно уже не выйдет: будет вызван std::terminate."
+  },
+  {
+    "objectID": "ru/posts/2026-12-02-leaked-static-mutex/index.html#а-constinit",
+    "href": "ru/posts/2026-12-02-leaked-static-mutex/index.html#а-constinit",
+    "title": "Мьютекс, который я не уничтожаю",
+    "section": "А constinit?",
+    "text": "А constinit?\nРядом в коде есть флаги constinit std::atomic&lt;bool&gt;, поэтому вопрос напрашивается: может, и мьютекс сделать constinit?\nС std::mutex всё зависит от используемой стандартной библиотеки и версии инструментов. Например, в MSVC STL конструктор сделали constexpr в этом изменении, а позднее деструктор сделали тривиальным.\nЭто влияет на то, как можно инициализировать мьютекс и что происходит при завершении работы. Но constinit сам по себе говорит об инициализации, а не выражает намерение «никогда не уничтожать этот объект». В данном случае я выбрал явный вариант, который не ставит время жизни самого мьютекса в зависимость от порядка уничтожения статиков.\nКстати, у изменения конструктора MSVC нашлась своя история. Приложения, собранные новым тулчейном, могли падать внутри работы с мьютексом, если загружали более старую msvcp140.dll. Microsoft отдельно отмечает ограничение бинарной совместимости: установленный runtime должен соответствовать используемому тулчейну или быть новее. Вот отчёт об одном таком случае и запись в changelog.\nЭто отдельная проблема совместимости runtime; выделение мьютекса через new само по себе её не исправляет."
+  },
+  {
+    "objectID": "ru/posts/2026-12-02-leaked-static-mutex/index.html#что-этот-мьютекс-не-исправляет",
+    "href": "ru/posts/2026-12-02-leaked-static-mutex/index.html#что-этот-мьютекс-не-исправляет",
+    "title": "Мьютекс, который я не уничтожаю",
+    "section": "Что этот мьютекс не исправляет",
+    "text": "Что этот мьютекс не исправляет\nНеуничтожаемый мьютекс решает только вопрос его времени жизни. Он не делает безопасным произвольный код при завершении процесса.\nНапример, на Windows при вызове ExitProcess остальные потоки завершаются до того, как DLL получат DLL_PROCESS_DETACH. Если один из завершённых потоков держал блокировку, а код при detach попытается её захватить, можно получить взаимоблокировку. Это отдельно описано в документации ExitProcess.\nС работой из DllMain вообще нужно быть осторожным: он вызывается под loader lock, поэтому там есть серьёзные ограничения на синхронизацию и вызовы других функций. У Microsoft есть отдельный документ с рекомендациями для DLL.\nВ коде библиотеки это тоже учитывается. На Windows обработка выхода зависит от варианта сборки: для MSVC с динамическим CRT используется регистрация через _crt_atexit, а модуль закрепляется в процессе. Для DLL с MinGW или статическим CRT обработчик при detach не ждёт оставшиеся колбэки. Подробности и ограничения есть в PR про завершение работы и в реализации.\nЕсть ещё отдельное ограничение: shutdown() нельзя вызывать из слушателя или колбэка библиотеки. Он может ждать завершения активных слушателей, а значит, такой вызов рисковал бы ждать сам себя. В текущей реализации это проверяется до захвата мьютекса, и вызов завершается исключением."
+  },
+  {
+    "objectID": "ru/posts/2026-12-02-leaked-static-mutex/index.html#и-сколько-же-он-ждёт",
+    "href": "ru/posts/2026-12-02-leaked-static-mutex/index.html#и-сколько-же-он-ждёт",
+    "title": "Мьютекс, который я не уничтожаю",
+    "section": "И сколько же он ждёт?",
+    "text": "И сколько же он ждёт?\nВ коде есть ожидание активных колбэков с тайм-аутом в две секунды. Оно используется обработчиком выхода и при явном shutdown().\nНо это не означает, что весь shutdown() гарантированно закончится за две секунды. После этого вызывается dxfg_v4_system_shutdown(), который ждёт завершения активных вызовов слушателей и закрытия объектов DXEndpoint. Общего двухсекундного тайм-аута для этого ожидания нет. Поэтому запускать shutdown() из произвольного позднего обработчика выхода и надеяться на быстрый результат — так себе идея.\nВ общем, одна маленькая утечка не заменяет нормальный порядок завершения работы. Она лишь убирает из этого порядка один мьютекс, чтобы он не успел исчезнуть раньше вызова shutdown().\nА начиналось всё с того, что процесс просто не хотел закрываться после main().\nEN"
+  },
+  {
+    "objectID": "about.html",
+    "href": "about.html",
+    "title": "About",
+    "section": "",
+    "text": "Anarxo-byteshifter, art-lover, cat-lover, science-lover"
+  },
+  {
+    "objectID": "ru/posts/2026-08-23-first-post/index.html",
+    "href": "ru/posts/2026-08-23-first-post/index.html",
+    "title": "Первый пост",
+    "section": "",
+    "text": "Этот блог был задуман для того, чтобы я мог сюда дампать мозг, если не справляются социалочки, канальчики в телеграме.\nEN"
+  },
+  {
+    "objectID": "ru/posts/2026-11-05-dbghelp-undname/index.html",
+    "href": "ru/posts/2026-11-05-dbghelp-undname/index.html",
+    "title": "Куда dbghelp дел параметры функции",
+    "section": "",
+    "text": "Проверял тут экспортируемые символы DLL: раскрывал их имена через UnDecorateSymbolName и сравнивал с эталоном в репозитории. Локально всё было хорошо, а вот в CI на windows-2022 проверка падала.\nВ итоге оказалось, что одна версия dbghelp.dll раскрывает имя нормально, а другая по дороге теряет кусок сигнатуры. И происходит это из-за флага, который вообще-то должен был просто убрать из вывода всякие __cdecl и __ptr64."
+  },
+  {
+    "objectID": "ru/posts/2026-11-05-dbghelp-undname/index.html#что-именно-отвалилось",
+    "href": "ru/posts/2026-11-05-dbghelp-undname/index.html#что-именно-отвалилось",
+    "title": "Куда dbghelp дел параметры функции",
+    "section": "Что именно отвалилось",
+    "text": "Что именно отвалилось\nЕсть, например, метод с параметром std::function&lt;void(const ErrorInfo &)&gt;. Его decorated-имя выглядит вот так:\n?setHandler@ErrorManager@v8@dxfcpp@@SAXV?$function@$$A6AXAEBUErrorInfo@v8@dxfcpp@@@Z@std@@@Z\nРаскрываю его с флагами UNDNAME_NO_MS_KEYWORDS | UNDNAME_NO_ACCESS_SPECIFIERS (0x0002 | 0x0080). Хотел получить имя без майкрософтовских ключевых слов и public::\nstatic void dxfcpp::v8::ErrorManager::setHandler(class std::function&lt;void (struct dxfcpp::v8::ErrorInfo const &)&gt;)\nА получаю:\nstatic void dxfcpp::v8::ErrorManager::setHandler(class std::function&lt;void &gt;)\nПараметры функции внутри std::function куда-то делись. Остался только возвращаемый void.\nС SimpleHandler&lt;void (...)&gt; и другими проверенными шаблонами с функциональным типом получилось то же самое."
+  },
+  {
+    "objectID": "ru/posts/2026-11-05-dbghelp-undname/index.html#проверил-разные-dbghelp.dll",
+    "href": "ru/posts/2026-11-05-dbghelp-undname/index.html#проверил-разные-dbghelp.dll",
+    "title": "Куда dbghelp дел параметры функции",
+    "section": "Проверил разные dbghelp.dll",
+    "text": "Проверил разные dbghelp.dll\nОдно и то же имя, те же флаги, четыре копии библиотеки:\n\n\n\n\n\n\n\n\nВерсия dbghelp.dll\nОткуда\nРезультат\n\n\n\n\n10.0.10150\nVisual Studio 2022, Graphics Debugger\nправильно\n\n\n10.0.22621\nWindows SDK, Debuggers\\x64\nstd::function&lt;void &gt;\n\n\n10.0.25921\nVisual Studio 2022, TestPlatform\nstd::function&lt;void &gt;\n\n\n10.0.26100\nSystem32 Windows 11 24H2\nправильно\n\n\n\nТо есть на свежей Windows 11 локально ошибка не воспроизводилась, а в CI попалась версия, которая теряет параметры.\nВ какой версии это сломалось и когда починилось, не знаю. В документации и списках изменений dbghelp ничего про это не нашёл. По моим проверкам можно сказать только, что в 22621 и 25921 проблема есть, а в 26100 уже нет.\nСтарая 10.0.10150 этот конкретный пример раскрыла нормально, но там другая беда: часть имён с rvalue-ссылками ($$Q) она вообще не раскрывает и возвращает как есть."
+  },
+  {
+    "objectID": "ru/posts/2026-11-05-dbghelp-undname/index.html#а-почему-флаг",
+    "href": "ru/posts/2026-11-05-dbghelp-undname/index.html#а-почему-флаг",
+    "title": "Куда dbghelp дел параметры функции",
+    "section": "А почему флаг?",
+    "text": "А почему флаг?\nЕсли убрать UNDNAME_NO_MS_KEYWORDS, те же версии раскрывают имя правильно. Проверил разные комбинации на 10.0.22621:\n\n\n\n\n\n\n\nФлаги\nРезультат\n\n\n\n\n0x0000\npublic: static void __cdecl ...setHandler(class std::function&lt;void __cdecl(struct dxfcpp::v8::ErrorInfo const & __ptr64)&gt;)\n\n\n0x0080\nstatic void __cdecl ...setHandler(class std::function&lt;void __cdecl(struct dxfcpp::v8::ErrorInfo const & __ptr64)&gt;)\n\n\n0x0002\npublic: static void ...setHandler(class std::function&lt;void &gt;)\n\n\n0x0082\nstatic void ...setHandler(class std::function&lt;void &gt;)\n\n\n\nПохоже, когда dbghelp убирает __cdecl из void __cdecl(...), заодно отваливается и следующий за ним список параметров. Но это предположение по результату, внутрь библиотеки я не заглядывал."
+  },
+  {
+    "objectID": "ru/posts/2026-11-05-dbghelp-undname/index.html#как-проверить-у-себя",
+    "href": "ru/posts/2026-11-05-dbghelp-undname/index.html#как-проверить-у-себя",
+    "title": "Куда dbghelp дел параметры функции",
+    "section": "Как проверить у себя",
+    "text": "Как проверить у себя\nМожно взять нужную копию dbghelp.dll и запустить вот такой скрипт:\nimport ctypes, sys\n\nname = b\"?setHandler@ErrorManager@v8@dxfcpp@@SAXV?$function@$$A6AXAEBUErrorInfo@v8@dxfcpp@@@Z@std@@@Z\"\ndbghelp = ctypes.WinDLL(sys.argv[1])  # Full path to the dbghelp.dll to test\nbuffer = ctypes.create_string_buffer(8192)\nfor flags in (0x0000, 0x0080, 0x0002, 0x0082):\n    dbghelp.UnDecorateSymbolName(name, buffer, len(buffer), flags)\n    print(hex(flags), buffer.value.decode())\nНапример:\npy -3 undname.py \"C:\\Program Files (x86)\\Windows Kits\\10\\Debuggers\\x64\\dbghelp.dll\"\npy -3 undname.py C:\\Windows\\System32\\dbghelp.dll\nА вот undname.exe из MSVC 14.40 это имя раскрывает правильно."
+  },
+  {
+    "objectID": "ru/posts/2026-11-05-dbghelp-undname/index.html#как-обошёл",
+    "href": "ru/posts/2026-11-05-dbghelp-undname/index.html#как-обошёл",
+    "title": "Куда dbghelp дел параметры функции",
+    "section": "Как обошёл",
+    "text": "Как обошёл\nВ итоге перестал передавать UNDNAME_NO_MS_KEYWORDS и убираю ключевые слова из результата сам.\nВ выводе с UNDNAME_NO_ACCESS_SPECIFIERS (0x0080) мне встретились соглашения о вызове перед именем или списком параметров (void __cdecl f, void __cdecl() и модификаторы после указателей и ссылок (const & __ptr64), )const __ptr64&).\nДля них получилось вот такое выражение:\nimport re\n\nMS_KEYWORDS = re.compile(r\"__(?:cdecl|stdcall|fastcall|thiscall|vectorcall|clrcall)\\b ?| __(?:ptr64|ptr32)\\b\")\n\ndef undecorate(name):\n    dbghelp.UnDecorateSymbolName(name.encode(\"ascii\"), buffer, len(buffer), 0x0080)  # UNDNAME_NO_ACCESS_SPECIFIERS\n    # A const method ends with a space (\"...(void)const \"), so remove that too.\n    return MS_KEYWORDS.sub(\"\", buffer.value.decode(\"ascii\")).rstrip()\nЗдесь dbghelp и buffer — объекты из примера выше. На моей DLL с 3351 экспортируемым именем результаты для 10.0.22621, 10.0.25921 и 10.0.26100 после такой обработки совпали до символа.\nОт результата встроенного флага вывод отличается в одном месте: ref-qualifier пишется слитно — const& вместо const &. Для сверки мне это не мешает, если эталон получен тем же способом.\nМожно ещё сравнивать сами decorated-имена, а раскрытые оставлять для людей. Но при этом тоже надо учитывать, каким компилятором имена были получены.\nEN"
+  },
+  {
     "objectID": "index.html",
     "href": "index.html",
     "title": "ttldtor’s blog",
     "section": "",
-    "text": "Where did dbghelp put my function parameters?\n\n\n\nen\n\nC++\n\nWindows\n\ndbghelp\n\n\n\n\n\n\n\n\n\n\n\nNov 5, 2026\n\n\nttldtor\n\n\n\n\n\n\n\n\n\n\n\n\nКуда dbghelp дел параметры функции\n\n\n\nru\n\nC++\n\nWindows\n\ndbghelp\n\n\n\n\n\n\n\n\n\n\n\nNov 5, 2026\n\n\nttldtor\n\n\n\n\n\n\n\n\n\n\n\n\nParser Fix in Process\n\n\n\nen\n\nProcess\n\nLinux\n\n\n\n\n\n\n\n\n\n\n\nSep 15, 2026\n\n\nttldtor\n\n\n\n\n\n\n\n\n\n\n\n\nФикс парсера в Process\n\n\n\nru\n\nProcess\n\nLinux\n\n\n\n\n\n\n\n\n\n\n\nSep 15, 2026\n\n\nttldtor\n\n\n\n\n\n\n\n\n\n\n\n\nFirst post\n\n\n\nen\n\n\n\n\n\n\n\n\n\n\n\nAug 23, 2026\n\n\nttldtor\n\n\n\n\n\n\n\n\n\n\n\n\nПервый пост\n\n\n\nru\n\n\n\n\n\n\n\n\n\n\n\nAug 23, 2026\n\n\nttldtor\n\n\n\n\n\nNo matching items"
+    "text": "The mutex I never destroy\n\n\n\nen\n\nC++\n\nGraalVM\n\nWindows\n\n\n\n\n\n\n\n\n\n\n\nDec 2, 2026\n\n\nttldtor\n\n\n\n\n\n\n\n\n\n\n\n\nМьютекс, который я не уничтожаю\n\n\n\nru\n\nC++\n\nGraalVM\n\nWindows\n\n\n\n\n\n\n\n\n\n\n\nDec 2, 2026\n\n\nttldtor\n\n\n\n\n\n\n\n\n\n\n\n\nWhere did dbghelp put my function parameters?\n\n\n\nen\n\nC++\n\nWindows\n\ndbghelp\n\n\n\n\n\n\n\n\n\n\n\nNov 5, 2026\n\n\nttldtor\n\n\n\n\n\n\n\n\n\n\n\n\nКуда dbghelp дел параметры функции\n\n\n\nru\n\nC++\n\nWindows\n\ndbghelp\n\n\n\n\n\n\n\n\n\n\n\nNov 5, 2026\n\n\nttldtor\n\n\n\n\n\n\n\n\n\n\n\n\nParser Fix in Process\n\n\n\nen\n\nProcess\n\nLinux\n\n\n\n\n\n\n\n\n\n\n\nSep 15, 2026\n\n\nttldtor\n\n\n\n\n\n\n\n\n\n\n\n\nФикс парсера в Process\n\n\n\nru\n\nProcess\n\nLinux\n\n\n\n\n\n\n\n\n\n\n\nSep 15, 2026\n\n\nttldtor\n\n\n\n\n\n\n\n\n\n\n\n\nFirst post\n\n\n\nen\n\n\n\n\n\n\n\n\n\n\n\nAug 23, 2026\n\n\nttldtor\n\n\n\n\n\n\n\n\n\n\n\n\nПервый пост\n\n\n\nru\n\n\n\n\n\n\n\n\n\n\n\nAug 23, 2026\n\n\nttldtor\n\n\n\n\n\nNo matching items"
   },
   {
     "objectID": "en/posts/2026-08-23-first-post/index.html",
@@ -54,89 +236,5 @@
     "title": "Where did dbghelp put my function parameters?",
     "section": "The workaround",
     "text": "The workaround\nIn the end, I stopped passing UNDNAME_NO_MS_KEYWORDS and started removing the keywords from the output myself.\nIn the output with UNDNAME_NO_ACCESS_SPECIFIERS (0x0080), I found calling conventions before the name or parameter list (void __cdecl f, void __cdecl(), and modifiers after pointers and references (const & __ptr64), )const __ptr64&).\nHere’s the expression I ended up using for those:\nimport re\n\nMS_KEYWORDS = re.compile(r\"__(?:cdecl|stdcall|fastcall|thiscall|vectorcall|clrcall)\\b ?| __(?:ptr64|ptr32)\\b\")\n\ndef undecorate(name):\n    dbghelp.UnDecorateSymbolName(name.encode(\"ascii\"), buffer, len(buffer), 0x0080)  # UNDNAME_NO_ACCESS_SPECIFIERS\n    # A const method ends with a space (\"...(void)const \"), so remove that too.\n    return MS_KEYWORDS.sub(\"\", buffer.value.decode(\"ascii\")).rstrip()\nHere, dbghelp and buffer are the objects from the example above. On my DLL with 3,351 exported names, the results from 10.0.22621, 10.0.25921 and 10.0.26100 matched character for character after this processing.\nThere’s one difference from the built-in flag’s output: the ref-qualifier has no space before it — const& instead of const &. That doesn’t get in the way of my comparison as long as the reference list is produced the same way.\nAnother option is to compare the decorated names themselves and keep the undecorated ones for people to read. You’d still need to take into account which compiler produced the names, though.\nRU"
-  },
-  {
-    "objectID": "ru/index.html",
-    "href": "ru/index.html",
-    "title": "ttldtor’s blog",
-    "section": "",
-    "text": "Куда dbghelp дел параметры функции\n\n\n\nru\n\nC++\n\nWindows\n\ndbghelp\n\n\n\n\n\n\n\n\n\n\n\n5 нояб. 2026 г.\n\n\nttldtor\n\n\n\n\n\n\n\n\n\n\n\n\nФикс парсера в Process\n\n\n\nru\n\nProcess\n\nLinux\n\n\n\n\n\n\n\n\n\n\n\n15 сент. 2026 г.\n\n\nttldtor\n\n\n\n\n\n\n\n\n\n\n\n\nПервый пост\n\n\n\nru\n\n\n\n\n\n\n\n\n\n\n\n23 авг. 2026 г.\n\n\nttldtor\n\n\n\n\n\nНет подходящих элементов"
-  },
-  {
-    "objectID": "ru/posts/2026-09-15-process-fix/index.html",
-    "href": "ru/posts/2026-09-15-process-fix/index.html",
-    "title": "Фикс парсера в Process",
-    "section": "",
-    "text": "Пофиксил парсер для /proc/self/status, чтобы правильно считвать инфу о потребляемой памяти процессом в либе Process.\nДобавил тестов. Работает шикарно. Дальше надо будет разобраться с подсчётом виртуальной памяти.\nEN"
-  },
-  {
-    "objectID": "ru/posts/2026-11-05-dbghelp-undname/index.html",
-    "href": "ru/posts/2026-11-05-dbghelp-undname/index.html",
-    "title": "Куда dbghelp дел параметры функции",
-    "section": "",
-    "text": "Проверял тут экспортируемые символы DLL: раскрывал их имена через UnDecorateSymbolName и сравнивал с эталоном в репозитории. Локально всё было хорошо, а вот в CI на windows-2022 проверка падала.\nВ итоге оказалось, что одна версия dbghelp.dll раскрывает имя нормально, а другая по дороге теряет кусок сигнатуры. И происходит это из-за флага, который вообще-то должен был просто убрать из вывода всякие __cdecl и __ptr64."
-  },
-  {
-    "objectID": "ru/posts/2026-11-05-dbghelp-undname/index.html#что-именно-отвалилось",
-    "href": "ru/posts/2026-11-05-dbghelp-undname/index.html#что-именно-отвалилось",
-    "title": "Куда dbghelp дел параметры функции",
-    "section": "Что именно отвалилось",
-    "text": "Что именно отвалилось\nЕсть, например, метод с параметром std::function&lt;void(const ErrorInfo &)&gt;. Его decorated-имя выглядит вот так:\n?setHandler@ErrorManager@v8@dxfcpp@@SAXV?$function@$$A6AXAEBUErrorInfo@v8@dxfcpp@@@Z@std@@@Z\nРаскрываю его с флагами UNDNAME_NO_MS_KEYWORDS | UNDNAME_NO_ACCESS_SPECIFIERS (0x0002 | 0x0080). Хотел получить имя без майкрософтовских ключевых слов и public::\nstatic void dxfcpp::v8::ErrorManager::setHandler(class std::function&lt;void (struct dxfcpp::v8::ErrorInfo const &)&gt;)\nА получаю:\nstatic void dxfcpp::v8::ErrorManager::setHandler(class std::function&lt;void &gt;)\nПараметры функции внутри std::function куда-то делись. Остался только возвращаемый void.\nС SimpleHandler&lt;void (...)&gt; и другими проверенными шаблонами с функциональным типом получилось то же самое."
-  },
-  {
-    "objectID": "ru/posts/2026-11-05-dbghelp-undname/index.html#проверил-разные-dbghelp.dll",
-    "href": "ru/posts/2026-11-05-dbghelp-undname/index.html#проверил-разные-dbghelp.dll",
-    "title": "Куда dbghelp дел параметры функции",
-    "section": "Проверил разные dbghelp.dll",
-    "text": "Проверил разные dbghelp.dll\nОдно и то же имя, те же флаги, четыре копии библиотеки:\n\n\n\n\n\n\n\n\nВерсия dbghelp.dll\nОткуда\nРезультат\n\n\n\n\n10.0.10150\nVisual Studio 2022, Graphics Debugger\nправильно\n\n\n10.0.22621\nWindows SDK, Debuggers\\x64\nstd::function&lt;void &gt;\n\n\n10.0.25921\nVisual Studio 2022, TestPlatform\nstd::function&lt;void &gt;\n\n\n10.0.26100\nSystem32 Windows 11 24H2\nправильно\n\n\n\nТо есть на свежей Windows 11 локально ошибка не воспроизводилась, а в CI попалась версия, которая теряет параметры.\nВ какой версии это сломалось и когда починилось, не знаю. В документации и списках изменений dbghelp ничего про это не нашёл. По моим проверкам можно сказать только, что в 22621 и 25921 проблема есть, а в 26100 уже нет.\nСтарая 10.0.10150 этот конкретный пример раскрыла нормально, но там другая беда: часть имён с rvalue-ссылками ($$Q) она вообще не раскрывает и возвращает как есть."
-  },
-  {
-    "objectID": "ru/posts/2026-11-05-dbghelp-undname/index.html#а-почему-флаг",
-    "href": "ru/posts/2026-11-05-dbghelp-undname/index.html#а-почему-флаг",
-    "title": "Куда dbghelp дел параметры функции",
-    "section": "А почему флаг?",
-    "text": "А почему флаг?\nЕсли убрать UNDNAME_NO_MS_KEYWORDS, те же версии раскрывают имя правильно. Проверил разные комбинации на 10.0.22621:\n\n\n\n\n\n\n\nФлаги\nРезультат\n\n\n\n\n0x0000\npublic: static void __cdecl ...setHandler(class std::function&lt;void __cdecl(struct dxfcpp::v8::ErrorInfo const & __ptr64)&gt;)\n\n\n0x0080\nstatic void __cdecl ...setHandler(class std::function&lt;void __cdecl(struct dxfcpp::v8::ErrorInfo const & __ptr64)&gt;)\n\n\n0x0002\npublic: static void ...setHandler(class std::function&lt;void &gt;)\n\n\n0x0082\nstatic void ...setHandler(class std::function&lt;void &gt;)\n\n\n\nПохоже, когда dbghelp убирает __cdecl из void __cdecl(...), заодно отваливается и следующий за ним список параметров. Но это предположение по результату, внутрь библиотеки я не заглядывал."
-  },
-  {
-    "objectID": "ru/posts/2026-11-05-dbghelp-undname/index.html#как-проверить-у-себя",
-    "href": "ru/posts/2026-11-05-dbghelp-undname/index.html#как-проверить-у-себя",
-    "title": "Куда dbghelp дел параметры функции",
-    "section": "Как проверить у себя",
-    "text": "Как проверить у себя\nМожно взять нужную копию dbghelp.dll и запустить вот такой скрипт:\nimport ctypes, sys\n\nname = b\"?setHandler@ErrorManager@v8@dxfcpp@@SAXV?$function@$$A6AXAEBUErrorInfo@v8@dxfcpp@@@Z@std@@@Z\"\ndbghelp = ctypes.WinDLL(sys.argv[1])  # Full path to the dbghelp.dll to test\nbuffer = ctypes.create_string_buffer(8192)\nfor flags in (0x0000, 0x0080, 0x0002, 0x0082):\n    dbghelp.UnDecorateSymbolName(name, buffer, len(buffer), flags)\n    print(hex(flags), buffer.value.decode())\nНапример:\npy -3 undname.py \"C:\\Program Files (x86)\\Windows Kits\\10\\Debuggers\\x64\\dbghelp.dll\"\npy -3 undname.py C:\\Windows\\System32\\dbghelp.dll\nА вот undname.exe из MSVC 14.40 это имя раскрывает правильно."
-  },
-  {
-    "objectID": "ru/posts/2026-11-05-dbghelp-undname/index.html#как-обошёл",
-    "href": "ru/posts/2026-11-05-dbghelp-undname/index.html#как-обошёл",
-    "title": "Куда dbghelp дел параметры функции",
-    "section": "Как обошёл",
-    "text": "Как обошёл\nВ итоге перестал передавать UNDNAME_NO_MS_KEYWORDS и убираю ключевые слова из результата сам.\nВ выводе с UNDNAME_NO_ACCESS_SPECIFIERS (0x0080) мне встретились соглашения о вызове перед именем или списком параметров (void __cdecl f, void __cdecl() и модификаторы после указателей и ссылок (const & __ptr64), )const __ptr64&).\nДля них получилось вот такое выражение:\nimport re\n\nMS_KEYWORDS = re.compile(r\"__(?:cdecl|stdcall|fastcall|thiscall|vectorcall|clrcall)\\b ?| __(?:ptr64|ptr32)\\b\")\n\ndef undecorate(name):\n    dbghelp.UnDecorateSymbolName(name.encode(\"ascii\"), buffer, len(buffer), 0x0080)  # UNDNAME_NO_ACCESS_SPECIFIERS\n    # A const method ends with a space (\"...(void)const \"), so remove that too.\n    return MS_KEYWORDS.sub(\"\", buffer.value.decode(\"ascii\")).rstrip()\nЗдесь dbghelp и buffer — объекты из примера выше. На моей DLL с 3351 экспортируемым именем результаты для 10.0.22621, 10.0.25921 и 10.0.26100 после такой обработки совпали до символа.\nОт результата встроенного флага вывод отличается в одном месте: ref-qualifier пишется слитно — const& вместо const &. Для сверки мне это не мешает, если эталон получен тем же способом.\nМожно ещё сравнивать сами decorated-имена, а раскрытые оставлять для людей. Но при этом тоже надо учитывать, каким компилятором имена были получены.\nEN"
-  },
-  {
-    "objectID": "ru/posts/2026-08-23-first-post/index.html",
-    "href": "ru/posts/2026-08-23-first-post/index.html",
-    "title": "Первый пост",
-    "section": "",
-    "text": "Этот блог был задуман для того, чтобы я мог сюда дампать мозг, если не справляются социалочки, канальчики в телеграме.\nEN"
-  },
-  {
-    "objectID": "about.html",
-    "href": "about.html",
-    "title": "About",
-    "section": "",
-    "text": "Anarxo-byteshifter, art-lover, cat-lover, science-lover"
-  },
-  {
-    "objectID": "en/posts/2026-09-15-process-fix/index.html",
-    "href": "en/posts/2026-09-15-process-fix/index.html",
-    "title": "Parser Fix in Process",
-    "section": "",
-    "text": "I fixed the /proc/self/status parser in the Process library so that it correctly reads information about a process’s memory usage.\nI also added more tests. It works great. Next, I need to figure out how to calculate virtual memory usage properly.\nRU"
-  },
-  {
-    "objectID": "en/index.html",
-    "href": "en/index.html",
-    "title": "ttldtor’s blog",
-    "section": "",
-    "text": "Where did dbghelp put my function parameters?\n\n\n\nen\n\nC++\n\nWindows\n\ndbghelp\n\n\n\n\n\n\n\n\n\n\n\nNov 5, 2026\n\n\nttldtor\n\n\n\n\n\n\n\n\n\n\n\n\nParser Fix in Process\n\n\n\nen\n\nProcess\n\nLinux\n\n\n\n\n\n\n\n\n\n\n\nSep 15, 2026\n\n\nttldtor\n\n\n\n\n\n\n\n\n\n\n\n\nFirst post\n\n\n\nen\n\n\n\n\n\n\n\n\n\n\n\nAug 23, 2026\n\n\nttldtor\n\n\n\n\n\nNo matching items"
   }
 ]
