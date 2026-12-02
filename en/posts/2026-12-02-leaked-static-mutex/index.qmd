@@ -1,0 +1,118 @@
+---
+title: "The mutex I never destroy"
+author: "ttldtor"
+date: 2026-12-02
+categories: [en, C++, GraalVM, Windows]
+---
+
+I was working on shutdown in dxFeed Graal C++ API recently and ended up with this:
+
+```cpp
+std::mutex &shutdownMutex() noexcept {
+    static auto &mutex = *new std::mutex{};
+
+    return mutex;
+}
+```
+
+Looks suspicious: I allocate a mutex with `new` and never delete it. But this time it's on purpose.
+
+`shutdown()` can be called from a static object's destructor. By then, other statics may already be getting destroyed, so I don't want to rely on an ordinary static mutex still being available.
+
+To explain why I needed this mutex in the first place, though, I need to talk a bit about how the library shuts down.
+
+## How it started
+
+dxFeed Graal C++ API is a C++ wrapper around a library built with GraalVM Native Image. The runtime has its own threads, which among other things call user event listeners.
+
+The Graal isolate used to be a function-local static. When the program exited, its destructor released Java objects and called `graal_detach_all_threads_and_tear_down_isolate()`.
+
+It turned out that shutdown could hang with an open connection: teardown waits for the Java threads to finish, and they're still busy doing their thing. `main()` has returned, but the process is still there.
+
+There was another problem too: static registries could be destroyed while callbacks were still running. ASan quite rightly found a `heap-use-after-free` there.
+
+In [the fix](https://github.com/dxFeed/dxfeed-graal-cxx-api/pull/158), I stopped automatically destroying the isolate and several objects used by callbacks, and added an explicit `dxfcpp::shutdown()` for a clean shutdown.
+
+There's also an exit handler now: it stops new callbacks and waits for a limited time for callbacks already in progress. This isn't a blanket guarantee for every static in the application, though. For example, statics created after the handler is registered may be destroyed before it runs.
+
+## Where the second shutdown came from
+
+Later, another problem showed up in the sanitizer tests.
+
+LeakSanitizer saw the memory of the still-running Graal isolate at exit. There was a suppression for it, but that also hid leaks in the C++ API when SDK frames appeared in the allocation stack. Not great when the filter you need also hides things you want to find.
+
+So I added an internal `Isolate::shutdownAndTearDown()` for sanitizer tests. It calls `shutdown()` first and then, if possible, destroys the isolate with `graal_detach_all_threads_and_tear_down_isolate()`.
+
+The details and verification results are in [the PR for that change](https://github.com/dxFeed/dxfeed-graal-cxx-api/pull/233).
+
+That left me with two operations that need to be ordered against each other: the regular `shutdown()` and the test teardown. That's what `shutdownMutex()` is for.
+
+There's a detail here: `shutdownAndTearDown()` calls `shutdown()` first, then separately acquires the same mutex for teardown. It doesn't hold one continuous lock across both stages. Teardown also checks for callbacks still in progress and can refuse to destroy the isolate if any remain.
+
+## Why allocate the mutex with `new`?
+
+I could have written it like this:
+
+```cpp
+std::mutex &shutdownMutex() noexcept {
+    static std::mutex mutex;
+
+    return mutex;
+}
+```
+
+Function-local statics are convenient because C++ makes their dynamic initialization thread-safe: if several threads first reach the declaration at the same time, one initializes the object and the others wait.
+
+But creation isn't the only problem here. The mutex also needs to be available while the program is shutting down.
+
+Suppose a user has a global object that closes subscriptions and calls `shutdown()` in its destructor. If the mutex has already been destroyed by then, it can't be used. Passing through the definition of a previously destroyed local static during another static object's destruction is [undefined behavior](https://eel.is/c%2B%2Bdraft/basic.start.term).
+
+I don't want to reduce all of this to “constructed later, destroyed earlier” without qualifications, though. The ordering depends on the kind of initialization, the object's properties and the language rules in use. For example, a mutex can be constant-initialized; the current working draft of the standard also has a separate ordering rule for objects with *constant destruction*.
+
+So here I chose not to rely on an ordinary static mutex being destroyed in the right order:
+
+```cpp
+static auto &mutex = *new std::mutex{};
+```
+
+The reference is a function-local static, while the mutex itself is allocated separately. There's no `delete`, so the mutex's destructor isn't called when the program exits. The operating system reclaims the memory when the process ends.
+
+This isn't a new trick: the [C++ FAQ](https://isocpp.org/wiki/faq/ctors#static-init-order-on-first-use), for example, describes an object created on first use and intentionally never destroyed.
+
+There is a cost, though. `shutdownMutex()` is declared `noexcept`, and the first call performs a `new`. If allocation throws an exception, it can't escape the function: `std::terminate` will be called.
+
+## What about `constinit`?
+
+There are `constinit std::atomic<bool>` flags nearby in the code, so the question is: why not make the mutex `constinit` too?
+
+With `std::mutex`, that depends on the standard library and toolchain version. For example, MSVC STL made the constructor `constexpr` in [this change](https://github.com/microsoft/STL/pull/3824), and later made the destructor [trivial](https://github.com/microsoft/STL/pull/4390).
+
+That affects how the mutex can be initialized and what happens during shutdown. But `constinit` itself is about initialization; it doesn't express “never destroy this object”. Here I chose an explicit way to keep the mutex's lifetime independent of the order in which statics are destroyed.
+
+By the way, the MSVC constructor change had a story of its own. Applications built with a newer toolchain could crash inside mutex code if they loaded an older `msvcp140.dll`. Microsoft notes the binary compatibility restriction: the installed runtime needs to match the toolchain or be newer. Here's [one report](https://github.com/microsoft/STL/issues/4730) and the [changelog entry](https://github.com/microsoft/STL/wiki/Changelog/8b2a8f018ffabcd8407b9115d5a7128260c7cefe).
+
+That's a separate runtime compatibility issue; allocating the mutex with `new` doesn't fix it by itself.
+
+## What this mutex doesn't fix
+
+Never destroying the mutex only addresses its lifetime. It doesn't make arbitrary code safe to run during process termination.
+
+On Windows, for example, `ExitProcess` terminates the other threads before DLLs receive `DLL_PROCESS_DETACH`. If one of those threads held a lock and detach code tries to acquire it, the process can deadlock. The [ExitProcess documentation](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-exitprocess) describes this case.
+
+You also have to be careful with work in `DllMain`: it runs under the loader lock, so there are significant restrictions on synchronization and calls to other functions. Microsoft has a separate document on [DLL best practices](https://learn.microsoft.com/en-us/windows/win32/dlls/dynamic-link-library-best-practices).
+
+The library takes this into account too. On Windows, exit handling depends on the build: with MSVC and the dynamic CRT, the handler is registered through `_crt_atexit` and the module is pinned in the process. For a DLL built with MinGW or the static CRT, the handler doesn't wait for remaining callbacks during detach. The details and limitations are in the [shutdown PR](https://github.com/dxFeed/dxfeed-graal-cxx-api/pull/158) and the [implementation](https://github.com/dxFeed/dxfeed-graal-cxx-api/blob/eea957bf08bcd56001dcc0c549b4dbb1217a653e/src/internal/Isolate.cpp#L283-L350).
+
+There's another restriction: `shutdown()` can't be called from a listener or a library callback. It may wait for active listeners to finish, so such a call could end up waiting for itself. The current implementation checks this before acquiring the mutex and throws an exception.
+
+## So how long does it wait?
+
+The code waits up to **two seconds** for callbacks in progress. Both the exit handler and an explicit `shutdown()` use that wait.
+
+That doesn't mean the whole `shutdown()` is guaranteed to finish in two seconds. Afterwards, it calls `dxfg_v4_system_shutdown()`, which waits for active listener calls to finish and `DXEndpoint` objects to close. There's no overall two-second timeout on that wait. So calling `shutdown()` from an arbitrary late exit handler and hoping it returns quickly isn't a great idea.
+
+In the end, one small leak doesn't replace a proper shutdown sequence. It just takes one mutex out of that sequence so it can't disappear before a call to `shutdown()`.
+
+And it all started with a process that simply didn't want to exit after `main()`.
+
+[RU](../../../ru/posts/2026-12-02-leaked-static-mutex/index.qmd)
