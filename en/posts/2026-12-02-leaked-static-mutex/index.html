@@ -9,7 +9,7 @@
 <meta name="author" content="ttldtor">
 <meta name="dcterms.date" content="2026-12-02">
 
-<title>The mutex I never destroy – ttldtor’s blog</title>
+<title>Why allocate a mutex with new? – ttldtor’s blog</title>
 <style>
 /* Default styles provided by pandoc.
 ** See https://pandoc.org/MANUAL.html#variables-for-html for config info.
@@ -200,7 +200,7 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 <header id="title-block-header" class="quarto-title-block default page-columns page-full">
   <div class="quarto-title-banner page-columns page-full">
     <div class="quarto-title column-body">
-      <h1 class="title">The mutex I never destroy</h1>
+      <h1 class="title">Why allocate a mutex with new?</h1>
                                 <div class="quarto-categories">
                 <div class="quarto-category">en</div>
                 <div class="quarto-category">C++</div>
@@ -227,6 +227,12 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
       </div>
     </div>
     
+      <div>
+      <div class="quarto-title-meta-heading">Modified</div>
+      <div class="quarto-title-meta-contents">
+        <p class="date-modified">December 3, 2026</p>
+      </div>
+    </div>
       
     </div>
     
@@ -248,67 +254,129 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 <span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a></span>
 <span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> mutex<span class="op">;</span></span>
 <span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
-<p>Looks suspicious: I allocate a mutex with <code>new</code> and never delete it. But this time it’s on purpose.</p>
-<p><code>shutdown()</code> can be called from a static object’s destructor. By then, other statics may already be getting destroyed, so I don’t want to rely on an ordinary static mutex still being available.</p>
-<p>To explain why I needed this mutex in the first place, though, I need to talk a bit about how the library shuts down.</p>
+<p>It looks suspicious: I allocate a mutex with <code>new</code> and never delete it. But I need a mutex that will still be alive when a static object’s destructor needs it. So I create it separately and deliberately never destroy it.</p>
+<p>The point is the combination of <code>new</code> and no <code>delete</code>. Heap allocation by itself doesn’t guarantee anything: if I put the mutex in a static <code>std::unique_ptr</code>, it will be destroyed automatically along with its owner.</p>
+<p>To explain why I needed this mutex in the first place, though, I need to say a bit about how the library shuts down.</p>
 <section id="how-it-started" class="level2">
 <h2 class="anchored" data-anchor-id="how-it-started">How it started</h2>
 <p>dxFeed Graal C++ API is a C++ wrapper around a library built with GraalVM Native Image. The runtime has its own threads, which among other things call user event listeners.</p>
-<p>The Graal isolate used to be a function-local static. When the program exited, its destructor released Java objects and called <code>graal_detach_all_threads_and_tear_down_isolate()</code>.</p>
+<p>The Graal isolate used to be stored in a function-local static. When the program exited, its destructor released Java objects and called <code>graal_detach_all_threads_and_tear_down_isolate()</code>.</p>
 <p>It turned out that shutdown could hang with an open connection: teardown waits for the Java threads to finish, and they’re still busy doing their thing. <code>main()</code> has returned, but the process is still there.</p>
 <p>There was another problem too: static registries could be destroyed while callbacks were still running. ASan quite rightly found a <code>heap-use-after-free</code> there.</p>
-<p>In <a href="https://github.com/dxFeed/dxfeed-graal-cxx-api/pull/158">the fix</a>, I stopped automatically destroying the isolate and several objects used by callbacks, and added an explicit <code>dxfcpp::shutdown()</code> for a clean shutdown.</p>
-<p>There’s also an exit handler now: it stops new callbacks and waits for a limited time for callbacks already in progress. This isn’t a blanket guarantee for every static in the application, though. For example, statics created after the handler is registered may be destroyed before it runs.</p>
+<p>In <a href="https://github.com/dxFeed/dxfeed-graal-cxx-api/pull/158">the fix</a>, I stopped automatically destroying the isolate and several objects used by callbacks, and added an explicit <code>dxfcpp::shutdown()</code> for an orderly shutdown.</p>
+<p>There’s also an exit handler now: it prevents new callbacks and waits for a limited time for callbacks already in progress. This isn’t a blanket guarantee for every static in the application, though. For example, statics created after the handler is registered may be destroyed before it runs.</p>
 </section>
 <section id="where-the-second-shutdown-came-from" class="level2">
 <h2 class="anchored" data-anchor-id="where-the-second-shutdown-came-from">Where the second shutdown came from</h2>
 <p>Later, another problem showed up in the sanitizer tests.</p>
-<p>LeakSanitizer saw the memory of the still-running Graal isolate at exit. There was a suppression for it, but that also hid leaks in the C++ API when SDK frames appeared in the allocation stack. Not great when the filter you need also hides things you want to find.</p>
-<p>So I added an internal <code>Isolate::shutdownAndTearDown()</code> for sanitizer tests. It calls <code>shutdown()</code> first and then, if possible, destroys the isolate with <code>graal_detach_all_threads_and_tear_down_isolate()</code>.</p>
+<p>LeakSanitizer saw the memory of the Graal isolate left behind at exit. There was a suppression for it, but that also hid leaks in the C++ API when SDK frames appeared in the allocation stack. Not great when the filter you need also hides things you want to find.</p>
+<p>So an internal <code>Isolate::shutdownAndTearDown()</code> was added for sanitizer tests. It calls <code>shutdown()</code> first and then, if possible, destroys the isolate with <code>graal_detach_all_threads_and_tear_down_isolate()</code>.</p>
 <p>The details and verification results are in <a href="https://github.com/dxFeed/dxfeed-graal-cxx-api/pull/233">the PR for that change</a>.</p>
 <p>That left me with two operations that need to be ordered against each other: the regular <code>shutdown()</code> and the test teardown. That’s what <code>shutdownMutex()</code> is for.</p>
 <p>There’s a detail here: <code>shutdownAndTearDown()</code> calls <code>shutdown()</code> first, then separately acquires the same mutex for teardown. It doesn’t hold one continuous lock across both stages. Teardown also checks for callbacks still in progress and can refuse to destroy the isolate if any remain.</p>
 </section>
-<section id="why-allocate-the-mutex-with-new" class="level2">
-<h2 class="anchored" data-anchor-id="why-allocate-the-mutex-with-new">Why allocate the mutex with <code>new</code>?</h2>
-<p>I could have written it like this:</p>
+<section id="what-changes-when-you-use-new" class="level2">
+<h2 class="anchored" data-anchor-id="what-changes-when-you-use-new">What changes when you use <code>new</code></h2>
+<p>The ordinary version would look like this:</p>
 <div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb2"><pre class="sourceCode cpp code-with-copy"><code class="sourceCode cpp"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a><span class="bu">std::</span>mutex <span class="op">&amp;</span>shutdownMutex<span class="op">()</span> <span class="kw">noexcept</span> <span class="op">{</span></span>
 <span id="cb2-2"><a href="#cb2-2" aria-hidden="true" tabindex="-1"></a>    <span class="at">static</span> <span class="bu">std::</span>mutex mutex<span class="op">;</span></span>
 <span id="cb2-3"><a href="#cb2-3" aria-hidden="true" tabindex="-1"></a></span>
 <span id="cb2-4"><a href="#cb2-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> mutex<span class="op">;</span></span>
 <span id="cb2-5"><a href="#cb2-5" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
-<p>Function-local statics are convenient because C++ makes their dynamic initialization thread-safe: if several threads first reach the declaration at the same time, one initializes the object and the others wait.</p>
-<p>But creation isn’t the only problem here. The mutex also needs to be available while the program is shutting down.</p>
-<p>Suppose a user has a global object that closes subscriptions and calls <code>shutdown()</code> in its destructor. If the mutex has already been destroyed by then, it can’t be used. Passing through the definition of a previously destroyed local static during another static object’s destruction is <a href="https://eel.is/c%2B%2Bdraft/basic.start.term">undefined behavior</a>.</p>
-<p>I don’t want to reduce all of this to “constructed later, destroyed earlier” without qualifications, though. The ordering depends on the kind of initialization, the object’s properties and the language rules in use. For example, a mutex can be constant-initialized; the current working draft of the standard also has a separate ordering rule for objects with <em>constant destruction</em>.</p>
-<p>So here I chose not to rely on an ordinary static mutex being destroyed in the right order:</p>
+<p>Here, the mutex itself is a static object. If its lifetime has already ended when a late shutdown call tries to lock it, the mutex can’t be used.</p>
+<p>For dynamically initialized statics without <em>constant destruction</em>, this sequence is possible: the user’s object is created first, the library’s object later, so at exit the library’s object is destroyed first, while the user’s destructor still wants to use it. That’s one way to run into static destruction order problems; it doesn’t mean every <code>std::mutex</code> on every platform ends up in that situation. The <a href="https://eel.is/c%2B%2Bdraft/basic.start.term">termination rules</a> account for initialization and destruction properties separately.</p>
+<p>Now the version used by the library:</p>
 <div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb3"><pre class="sourceCode cpp code-with-copy"><code class="sourceCode cpp"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="at">static</span> <span class="kw">auto</span> <span class="op">&amp;</span>mutex <span class="op">=</span> <span class="op">*</span><span class="kw">new</span> <span class="bu">std::</span>mutex<span class="op">{};</span></span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
-<p>The reference is a function-local static, while the mutex itself is allocated separately. There’s no <code>delete</code>, so the mutex’s destructor isn’t called when the program exits. The operating system reclaims the memory when the process ends.</p>
-<p>This isn’t a new trick: the <a href="https://isocpp.org/wiki/faq/ctors#static-init-order-on-first-use">C++ FAQ</a>, for example, describes an object created on first use and intentionally never destroyed.</p>
-<p>There is a cost, though. <code>shutdownMutex()</code> is declared <code>noexcept</code>, and the first call performs a <code>new</code>. If allocation throws an exception, it can’t escape the function: <code>std::terminate</code> will be called.</p>
+<p>The reference is static; the mutex itself is a separate dynamically created object. We don’t call <code>delete</code> or invoke its destructor manually, so automatic static destruction doesn’t destroy the mutex.</p>
+<p>On the first successful call, the mutex is created and the reference is initialized. Later calls return the same object. Users of the mutex don’t need to save their own references ahead of time.</p>
+<section id="wont-it-initialize-again" class="level3">
+<h3 class="anchored" data-anchor-id="wont-it-initialize-again">Won’t it initialize again?</h3>
+<p>No.&nbsp;Re-entering the function doesn’t mean its local static is initialized again. Since C++11, dynamic initialization is thread-safe: if another thread reaches the declaration while the first call is still initializing it, that thread waits. Once initialization succeeds, the initializer doesn’t run again. A retry is specified if initialization exits by throwing an exception. See <a href="https://eel.is/c%2B%2Bdraft/stmt.dcl#3">stmt.dcl</a>.</p>
+<p>Destroying the object doesn’t turn the local static back into an uninitialized variable. Passing through the definition of a previously destroyed local static while another static object is being destroyed is UB; it doesn’t resurrect the object.</p>
+<p>So the point here is to keep one object alive. The mutex isn’t created a second time during shutdown.</p>
+<p>Incidentally, MSVC added thread-safe local static initialization in Visual Studio 2015, enabled by default through <a href="https://learn.microsoft.com/en-us/cpp/build/reference/zc-threadsafeinit-thread-safe-local-static-initialization?view=msvc-170"><code>/Zc:threadSafeInit</code></a>. The implementation uses the UCRT and TLS; old Windows XP and Server 2003 have additional limitations. But this is all about creating the object. Our question is when it can be destroyed.</p>
 </section>
-<section id="what-about-constinit" class="level2">
-<h2 class="anchored" data-anchor-id="what-about-constinit">What about <code>constinit</code>?</h2>
-<p>There are <code>constinit std::atomic&lt;bool&gt;</code> flags nearby in the code, so the question is: why not make the mutex <code>constinit</code> too?</p>
-<p>With <code>std::mutex</code>, that depends on the standard library and toolchain version. For example, MSVC STL made the constructor <code>constexpr</code> in <a href="https://github.com/microsoft/STL/pull/3824">this change</a>, and later made the destructor <a href="https://github.com/microsoft/STL/pull/4390">trivial</a>.</p>
-<p>That affects how the mutex can be initialized and what happens during shutdown. But <code>constinit</code> itself is about initialization; it doesn’t express “never destroy this object”. Here I chose an explicit way to keep the mutex’s lifetime independent of the order in which statics are destroyed.</p>
-<p>By the way, the MSVC constructor change had a story of its own. Applications built with a newer toolchain could crash inside mutex code if they loaded an older <code>msvcp140.dll</code>. Microsoft notes the binary compatibility restriction: the installed runtime needs to match the toolchain or be newer. Here’s <a href="https://github.com/microsoft/STL/issues/4730">one report</a> and the <a href="https://github.com/microsoft/STL/wiki/Changelog/8b2a8f018ffabcd8407b9115d5a7128260c7cefe">changelog entry</a>.</p>
-<p>That’s a separate runtime compatibility issue; allocating the mutex with <code>new</code> doesn’t fix it by itself.</p>
+<section id="but-the-reference-is-static-too" class="level3">
+<h3 class="anchored" data-anchor-id="but-the-reference-is-static-too">But the reference is static too</h3>
+<p>That’s a separate question, and “references don’t have destructors” isn’t enough to answer it.</p>
+<p>According to <a href="https://eel.is/c%2B%2Bdraft/basic.life#3">basic.life</a>, the lifetime of a reference ends as if it were a scalar object that requires storage. Scalar objects have <a href="https://eel.is/c%2B%2Bdraft/expr.const.defns#3">constant destruction</a>, whether or not their initialization was dynamic.</p>
+<p>In the current working draft of the standard, destruction of such objects is deferred until after the other ordinary static destructors and <code>atexit</code> handlers have completed. So the reference is still available in the destructor we’re discussing, and the mutex is alive because it hasn’t been destroyed.</p>
+<p>This detail has a history: <a href="https://cplusplus.github.io/CWG/issues/2929.html">CWG 2929</a> was accepted as a defect report in November 2025. I’m relying on the corrected rules here; the older wording shouldn’t be explained with the blanket claim that an object with no destructor simply has no lifetime end.</p>
+<p>One more qualification: this explains the lifetime design; it doesn’t demonstrate a particular crash. In the <a href="https://github.com/dxFeed/dxfeed-graal-cxx-api/blob/eea957bf08bcd56001dcc0c549b4dbb1217a653e/src/internal/Isolate.cpp#L836-L853">implementation of <code>shutdown()</code></a>, <code>isShutDown()</code> is checked before the mutex is acquired. After a successful shutdown, a later call may return without reaching the mutex at all.</p>
 </section>
-<section id="what-this-mutex-doesnt-fix" class="level2">
-<h2 class="anchored" data-anchor-id="what-this-mutex-doesnt-fix">What this mutex doesn’t fix</h2>
-<p>Never destroying the mutex only addresses its lifetime. It doesn’t make arbitrary code safe to run during process termination.</p>
-<p>On Windows, for example, <code>ExitProcess</code> terminates the other threads before DLLs receive <code>DLL_PROCESS_DETACH</code>. If one of those threads held a lock and detach code tries to acquire it, the process can deadlock. The <a href="https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-exitprocess">ExitProcess documentation</a> describes this case.</p>
-<p>You also have to be careful with work in <code>DllMain</code>: it runs under the loader lock, so there are significant restrictions on synchronization and calls to other functions. Microsoft has a separate document on <a href="https://learn.microsoft.com/en-us/windows/win32/dlls/dynamic-link-library-best-practices">DLL best practices</a>.</p>
-<p>The library takes this into account too. On Windows, exit handling depends on the build: with MSVC and the dynamic CRT, the handler is registered through <code>_crt_atexit</code> and the module is pinned in the process. For a DLL built with MinGW or the static CRT, the handler doesn’t wait for remaining callbacks during detach. The details and limitations are in the <a href="https://github.com/dxFeed/dxfeed-graal-cxx-api/pull/158">shutdown PR</a> and the <a href="https://github.com/dxFeed/dxfeed-graal-cxx-api/blob/eea957bf08bcd56001dcc0c549b4dbb1217a653e/src/internal/Isolate.cpp#L283-L350">implementation</a>.</p>
-<p>There’s another restriction: <code>shutdown()</code> can’t be called from a listener or a library callback. It may wait for active listeners to finish, so such a call could end up waiting for itself. The current implementation checks this before acquiring the mutex and throws an exception.</p>
 </section>
-<section id="so-how-long-does-it-wait" class="level2">
-<h2 class="anchored" data-anchor-id="so-how-long-does-it-wait">So how long does it wait?</h2>
-<p>The code waits up to <strong>two seconds</strong> for callbacks in progress. Both the exit handler and an explicit <code>shutdown()</code> use that wait.</p>
-<p>That doesn’t mean the whole <code>shutdown()</code> is guaranteed to finish in two seconds. Afterwards, it calls <code>dxfg_v4_system_shutdown()</code>, which waits for active listener calls to finish and <code>DXEndpoint</code> objects to close. There’s no overall two-second timeout on that wait. So calling <code>shutdown()</code> from an arbitrary late exit handler and hoping it returns quickly isn’t a great idea.</p>
-<p>In the end, one small leak doesn’t replace a proper shutdown sequence. It just takes one mutex out of that sequence so it can’t disappear before a call to <code>shutdown()</code>.</p>
-<p>And it all started with a process that simply didn’t want to exit after <code>main()</code>.</p>
+<section id="why-not-constinit" class="level2">
+<h2 class="anchored" data-anchor-id="why-not-constinit">Why not <code>constinit</code>?</h2>
+<p>There are <code>constinit std::atomic&lt;bool&gt;</code> flags nearby in the code, so it’s natural to ask why the mutex isn’t declared that way too. But <code>constinit</code> requires static initialization; it doesn’t express the intent “never destroy this object”.</p>
+<p>With <code>std::mutex</code>, the implementation and its history matter:</p>
+<table class="caption-top table">
+<thead>
+<tr class="header">
+<th>Standard library</th>
+<th>What to keep in mind</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>MSVC STL</td>
+<td><a href="https://github.com/microsoft/STL/pull/3824">PR #3824</a> introduced a <code>constexpr</code> constructor. Later, <a href="https://github.com/microsoft/STL/pull/4390">PR #4390</a> removed the base class destructor that called <code>_Mtx_destroy_in_situ</code>, making destruction trivial. Older versions differ.</td>
+</tr>
+<tr class="even">
+<td>libc++</td>
+<td>The constructor is marked <code>constexpr</code>. Whether the destructor is trivial depends on the backend: pthread on glibc and Bionic, C11 on Fuchsia, and Win32 have a trivial-destructor option. Apple isn’t included in that optimization: destroying a pthread mutex can release kernel resources.</td>
+</tr>
+<tr class="odd">
+<td>libstdc++</td>
+<td>When <code>__GTHREAD_MUTEX_INIT</code> is available, a static initializer is used. Without it, the base class calls gthread initialization and destruction functions. Seeing <code>~mutex() = default</code> isn’t enough to know whether destruction does work.</td>
+</tr>
+</tbody>
+</table>
+<p>For libc++, see the <a href="https://github.com/llvm/llvm-project/blob/main/libcxx/include/__mutex/mutex.h">mutex declaration</a> and <a href="https://github.com/llvm/llvm-project/blob/main/libcxx/src/mutex_destructor.cpp">destructor implementation</a>. For libstdc++, see <a href="https://github.com/gcc-mirror/gcc/blob/master/libstdc%2B%2B-v3/include/bits/std_mutex.h">std_mutex.h</a>. The configuration matters, not just the library’s name.</p>
+<p>An ordinary static mutex with suitable destruction properties may also solve the problem. I’m not claiming that <code>new</code> is the only possible approach. Here I chose to make the mutex’s lack of automatic destruction explicit, rather than base the fix on properties of a particular STL version.</p>
+<section id="a-separate-msvc-runtime-issue" class="level3">
+<h3 class="anchored" data-anchor-id="a-separate-msvc-runtime-issue">A separate MSVC runtime issue</h3>
+<p>The MSVC constructor change had an unpleasant sequel. A program built with a newer toolchain could crash inside mutex code if it loaded an older <code>msvcp140.dll</code>. In <a href="https://github.com/microsoft/STL/issues/4730">report #4730</a>, the code was built with VS 2022 17.10: the example crashed with runtime 14.32 and worked with 14.40.</p>
+<p>Microsoft describes the compatibility restriction in the <a href="https://github.com/microsoft/STL/wiki/Changelog/8b2a8f018ffabcd8407b9115d5a7128260c7cefe">changelog</a>: the installed runtime needs to match the toolchain or be newer. <code>_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR</code> was provided to restore the previous initialization path.</p>
+<p>This matters when investigating a crash inside <code>lock()</code>, but allocating the mutex with <code>new</code> doesn’t fix that incompatibility. The constructor is still the same.</p>
+</section>
+</section>
+<section id="what-happens-during-shutdown-on-windows" class="level2">
+<h2 class="anchored" data-anchor-id="what-happens-during-shutdown-on-windows">What happens during shutdown on Windows</h2>
+<p>So far I’ve been talking about C++ object lifetimes. Windows adds the order in which the process exits and DLLs unload.</p>
+<p>During ordinary termination through the CRT, exit handlers and destructors run. Then, inside <code>ExitProcess</code>, Windows terminates the other threads and calls DLL entry points with <code>DLL_PROCESS_DETACH</code>. With a direct call to <code>ExitProcess</code>, you can’t assume the CRT cleanup ran first. These are separate stages: <a href="https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/exit-exit-exit">CRT <code>exit</code></a> and <a href="https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-exitprocess"><code>ExitProcess</code></a>.</p>
+<p>If a terminated thread held a lock and detach code tries to acquire it, the process can deadlock. A live mutex doesn’t mean an unlocked mutex. Omitting <code>delete</code> doesn’t help with that.</p>
+<p>Also, <code>DllMain</code> runs under the loader lock. Waiting for another thread or acquiring a lock tied to the loader can deadlock. Significant shutdown work should be done earlier, while the threads can still finish it. Microsoft has separate <a href="https://learn.microsoft.com/en-us/windows/win32/dlls/dynamic-link-library-best-practices">DLL best practices</a>.</p>
+<section id="why-_crt_atexit-is-involved" class="level3">
+<h3 class="anchored" data-anchor-id="why-_crt_atexit-is-involved">Why <code>_crt_atexit</code> is involved</h3>
+<p>On Microsoft platforms, <code>atexit</code> called from a DLL registers a handler that runs when the DLL unloads, after <code>DLL_PROCESS_DETACH</code>. The <a href="https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/atexit"><code>atexit</code> documentation</a> says so explicitly. By then, during process termination, it’s too late to wait for callbacks whose threads may already have stopped.</p>
+<p>In <a href="https://github.com/dxFeed/dxfeed-graal-cxx-api/blob/eea957bf08bcd56001dcc0c549b4dbb1217a653e/src/internal/Isolate.cpp#L306-L351"><code>registerExitHandler()</code></a>, the MSVC dynamic CRT build uses <code>_crt_atexit</code> to put the handler in the UCRT’s global exit table. The documentation for this function lives in the <a href="https://learn.microsoft.com/en-us/windows/win32/memory/crtatexit">enclave section</a>; for its use and build conditions in this library, the source is the useful reference.</p>
+<p>The module is also pinned with <code>GetModuleHandleExW</code> and <code>GET_MODULE_HANDLE_EX_FLAG_PIN</code>. Otherwise the DLL could be unloaded while the table still contains the address of its function. Under the <a href="https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-getmodulehandleexw">flag’s contract</a>, a pinned module stays loaded until the process exits.</p>
+<p>This isn’t a universal approach for every host. If the EXE uses its own CRT or calls <code>ExitProcess</code> directly, the relevant table may not run. That’s why there’s a separate <code>onDetach()</code> that only sets flags. In DLLs built with MinGW or the static CRT, the handler also doesn’t wait for callbacks still in progress.</p>
+<p>The exit handler doesn’t make every static in the application safe either. It is registered when the isolate is created; objects created later may start being destroyed before it runs.</p>
+</section>
+</section>
+<section id="what-still-needs-an-orderly-shutdown" class="level2">
+<h2 class="anchored" data-anchor-id="what-still-needs-an-orderly-shutdown">What still needs an orderly shutdown</h2>
+<p>The mutex orders the regular <code>shutdown()</code> and test teardown. It doesn’t replace stopping user threads, closing subscriptions, or arranging the application’s shutdown sequence.</p>
+<p>You can’t call <code>shutdown()</code> from a library listener or callback: it may wait for active listeners to finish, which would mean waiting for itself. If shutdown has not completed yet, the current implementation checks for this before acquiring the mutex and throws an exception.</p>
+<p>The code waits up to <strong>two seconds</strong> for callbacks in progress. Both the exit handler and an explicit <code>shutdown()</code> use this wait.</p>
+<p>But that isn’t an overall time limit for <code>shutdown()</code>. It then calls <code>dxfg_v4_system_shutdown()</code>, which waits for active listener calls to finish and for <code>DXEndpoint</code> objects to close. There is no overall two-second timeout on that wait. The C++ layer also has a separate wait for its object-release queue. So you can’t count on every late shutdown call returning quickly.</p>
+</section>
+<section id="what-about-leaksanitizer" class="level2">
+<h2 class="anchored" data-anchor-id="what-about-leaksanitizer">What about LeakSanitizer?</h2>
+<p>It’s easy to mix up two different cases: the small mutex that we still reference, and the memory of the Graal isolate.</p>
+<p>LSan looks for allocations it can’t reach. Its root set includes global memory, and it follows pointer-like values from those roots to other blocks. If the tool sees a path to the mutex from that set, it considers the allocation reachable. The mechanism is described in the <a href="https://github.com/google/sanitizers/wiki/AddressSanitizerLeakSanitizerDesignDocument#operation">LeakSanitizer design document</a>.</p>
+<p>But a <code>static auto &amp;</code> declaration doesn’t guarantee that the reference is stored in <code>.bss</code> or that every build will produce the same report. Those details depend on the implementation and the tool. LSan also has <a href="https://clang.llvm.org/docs/LeakSanitizer.html#supported-platforms">platform support limits</a>; a particular configuration needs to be tested. I wouldn’t promise that a sanitizer will never report this allocation.</p>
+<p>The isolate was a different problem: the suppression based on SDK frames also hid real leaks from C++ callbacks. That’s why the tests needed an explicit teardown. <a href="https://github.com/dxFeed/dxfeed-graal-cxx-api/pull/233">PR #233</a> added a scenario with a deliberate leak from a listener to check that LSan sees it without the broad suppression. That’s separate from whether LSan considers our mutex reachable.</p>
+</section>
+<section id="can-we-avoid-a-heap-leak" class="level2">
+<h2 class="anchored" data-anchor-id="can-we-avoid-a-heap-leak">Can we avoid a heap leak?</h2>
+<p>Yes. The <a href="https://isocpp.org/wiki/faq/ctors#static-init-order-on-first-use">C++ FAQ</a> describes construct on first use with an object that’s deliberately never deleted. There are also wrappers that keep an object in static storage and suppress its destruction.</p>
+<p>Chromium has <a href="https://chromium.googlesource.com/chromium/src/+/main/base/no_destructor.h"><code>base::NoDestructor&lt;T&gt;</code></a>, and Abseil has <a href="https://github.com/abseil/abseil-cpp/blob/master/absl/base/no_destructor.h"><code>absl::NoDestructor&lt;T&gt;</code></a>. They store the object inside the wrapper without a separate <code>new</code> and provide access to it. Used as a function-local static, they retain initialization on first use.</p>
+<p>Clang has <a href="https://clang.llvm.org/docs/AttributeReference.html#no-destroy"><code>[[clang::no_destroy]]</code></a>, which disables destruction at exit for a variable with static or thread storage duration. It’s a compiler extension; the attribute doesn’t provide lazy initialization by itself.</p>
+<p>The goal itself is ordinary enough: sometimes an object is needed until the very end, and there’s no need to run its destructor during exit. For one mutex, I used <code>new</code>. If there are many such objects, a named wrapper makes the intent clearer.</p>
+<p>There is a cost. The allocation remains until the process exits, and the first call can fail to allocate memory. <code>shutdownMutex()</code> is declared <code>noexcept</code>, so an exception from <code>new</code> will call <code>std::terminate</code>. “Never deleted” doesn’t mean “can’t fail to create”.</p>
+<p>In my case, one small intentional leak takes one mutex out of the destruction order. Everything else about shutdown — callbacks, threads, <code>DXEndpoint</code> objects, the isolate and DLLs — still needed to be handled separately.</p>
 <p><a href="../../../ru/posts/2026-12-02-leaked-static-mutex/index.html">RU</a></p>
 
 
